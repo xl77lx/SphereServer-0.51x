@@ -2591,6 +2591,51 @@ bool CChar::Spell_Teleport( CPointBase ptNew,
 	if ( ! ptNew.IsValid()) 
 		return false;
 
+	// A pet/follower must never be teleported onto the master's own tile.
+	// If the requested destination overlaps the master, move it to a free tile around him.
+	if ( ! IsClient() && IsStat( STATF_Pet ))
+	{
+		CChar * pPetOwn = NPC_GetOwner();
+		if ( pPetOwn != NULL && pPetOwn != this &&
+			pPetOwn->GetTopPoint().IsSame2D( ptNew ))
+		{
+			CPointMap masterp = pPetOwn->GetTopPoint();
+			if ( ! CanMoveWalkTo( masterp, false ))
+			{
+				g_Log.Event( LOGL_WARN, "PetTpBlocked pet=0%x master=0%x reason=nowalk\n",
+					(DWORD) GetUID(), (DWORD) pPetOwn->GetUID());
+				return false;
+			}
+			int iFace = ( pPetOwn->m_face_dir >= DIR_QTY ) ? (int) DIR_N : (int) pPetOwn->m_face_dir;
+			int iBack = (int) GetDirTurn( (DIR_TYPE) iFace, 4 );
+			static const int s_iTurnPet[] = { 0, 1, -1, 2, -2, 3, -3, 4 };
+			bool fLandOk = false;
+			for ( int iOff = 0; iOff < COUNTOF( s_iTurnPet ); iOff++ )
+			{
+				CPointMap ptTry( masterp );
+				ptTry.Move( GetDirTurn( (DIR_TYPE) iBack, s_iTurnPet[ iOff ] ), 1 );
+				ptTry.Normalize();
+				if ( ptTry.IsSame2D( masterp ))
+					continue;
+				CPointMap ptChk( ptTry );
+				if ( CanMoveWalkTo( ptChk, false ) == NULL )
+					continue;
+				ptNew = ptChk;
+				fLandOk = true;
+				break;
+			}
+			if ( ! fLandOk )
+			{
+				g_Log.Event( LOGL_WARN, "PetTpBlocked pet=0%x master=0%x reason=noaround\n",
+					(DWORD) GetUID(), (DWORD) pPetOwn->GetUID());
+				return false;
+			}
+			g_Log.Event( LOGL_WARN, "PetTpShift pet=0%x master=0%x land=%d,%d,%d\n",
+				(DWORD) GetUID(), (DWORD) pPetOwn->GetUID(),
+				ptNew.m_x, ptNew.m_y, ptNew.m_z );
+		}
+	}
+
 	Reveal();
 
 	if ( IsPriv(PRIV_JAILED))
@@ -2660,7 +2705,31 @@ static const TCHAR * szPunishMsg[] =
 				CPointMap masterp = GetTopPoint();	// it will modify the val.
 				if ( ! pChar->CanMoveWalkTo( masterp, false ))
 					continue;
-				pChar->Spell_Teleport( ptNew, fTakePets, fCheckAntiMagic, iEffect, iSound );
+				// Followers (pets/hired NPCs) must never land on the same tile as the master.
+				// Try the tile behind the master first, then the nearest free tile around him.
+				int iFace = ( m_face_dir >= DIR_QTY ) ? (int) DIR_N : (int) m_face_dir;
+				int iBack = (int) GetDirTurn( (DIR_TYPE) iFace, 4 );
+				static const int s_iTurn[] = { 0, 1, -1, 2, -2, 3, -3, 4 };
+				CPointMap ptLand( masterp );
+				bool fLandFound = false;
+				for ( int iOff = 0; iOff < COUNTOF( s_iTurn ); iOff++ )
+				{
+					CPointMap ptTry( masterp );
+					ptTry.Move( GetDirTurn( (DIR_TYPE) iBack, s_iTurn[ iOff ] ), 1 );
+					ptTry.Normalize();
+					if ( ptTry.IsSame2D( masterp ))
+						continue;
+					CPointMap ptChk( ptTry );
+					if ( pChar->CanMoveWalkTo( ptChk, false ) == NULL )
+						continue;
+					ptLand = ptChk;	// keep the z corrected by CanMoveWalkTo
+					fLandFound = true;
+					break;
+				}
+				g_Log.Event( LOGL_EVENT, "FollowerTp pet=0%x master=0%x land=%d,%d,%d found=%d\n",
+					(DWORD) pChar->GetUID(), (DWORD) GetUID(),
+					ptLand.m_x, ptLand.m_y, ptLand.m_z, (int) fLandFound );
+				pChar->Spell_Teleport( ptLand, fTakePets, fCheckAntiMagic, iEffect, iSound );
 			}
 		}
 	}

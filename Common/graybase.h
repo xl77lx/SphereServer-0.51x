@@ -341,6 +341,10 @@ public:
 	{
 		return( m_iClientVersion );
 	}
+	UINT GetSeed() const
+	{
+		return( m_seed );
+	}
 	bool IsInit() const
 	{
 		return( m_fInit );

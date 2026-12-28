@@ -990,6 +990,22 @@ CServer::CServer() : CServRef( GRAY_TITLE, SOCKET_LOCAL_ADDRESS )
 	m_iPlayerKarmaNeutral = -2000; // How much bad karma makes a player neutral?
 	m_iPlayerKarmaEvil = -8000;
 	m_iGuardLingerTime = 1*60*TICK_PER_SEC; // "GUARDLINGER",
+	m_iClientGuard = 1;		// "CLIENTGUARD"
+	m_iGuardLog = 1;		// "GUARDLOG"
+	m_iGuardExtraPkt = 0;	// "GUARDEXTRAPKT"
+	m_iGuardHandshake = 0;	// "GUARDHANDSHAKE"
+	m_iGuardPacketLen = 0;	// "GUARDPACKETLEN"
+	m_iGuardPacketDeny = 0;	// "GUARDPACKETDENY"
+	m_iGuardScore = 0;		// "GUARDSCORE"
+	m_iGuardScoreLimit = 5;	// "GUARDSCORELIMIT"
+	m_iGuardBanLimit = 10;	// "GUARDBANLIMIT"
+	m_iGuardBanTime = 30;	// "GUARDBANTIME"
+	m_iGuardBlockOfficial = 1;	// "GUARDBLOCKOFFICIAL" 1 = the official client.exe is not allowed in
+	m_iGuardLogRate = 60;	// "GUARDLOGRATE" seconds between two guard log lines from the same ip
+	m_iGuardWalkCode = 0;	// "GUARDWALKCODE" 0=off 1=warn 2=enforce
+	m_iGuardWalkMax = 105;	// "GUARDWALKMAX" steps per 10 s window. stock run = 100, no gear allowed at all
+	m_iGuardWalkAct = 1;	// "GUARDWALKACT" 1=msg 2=jail 3=kick 4=ban ip
+	memset( m_GuardNet, 0, sizeof( m_GuardNet ));	// guard deny ban table
 	m_iCriminalTimer = 3*60*TICK_PER_SEC;
 	m_iHitpointPercentOnRez = 10;
 	m_fLootingIsACrime = true;
@@ -1534,6 +1550,105 @@ bool CServer::CheckLogIPBlocked( in_addr IP, bool fPreAccept )
 	return( false );
 }
 
+// ===== client admission guard: per-ip deny ban + log rate limit =====
+
+static int _GuardNetFind( CServer::CGuardNetRec * pRec, int iMax, DWORD dwIP )
+{
+	for ( int i = 0; i < iMax; i++ )
+	{
+		if ( pRec[i].m_dwIP == dwIP )
+			return( i );
+	}
+	return( -1 );
+}
+
+bool CServer::GuardIsBanned( DWORD dwIP )
+{
+	// TRUE = this ip was rejected by the guard before: drop the connection at
+	// accept() time, without reading any data and without writing any log line.
+	if ( ! m_iClientGuard || dwIP == 0 )
+		return( false );
+
+	int i = _GuardNetFind( m_GuardNet, GUARD_NET_MAX, dwIP );
+	if ( i < 0 || ! m_GuardNet[i].m_dwBanUntil )
+		return( false );
+
+	if ( g_World.GetTime() >= m_GuardNet[i].m_dwBanUntil )
+	{
+		m_GuardNet[i].m_dwBanUntil = 0;	// ban expired (deny counter is kept)
+		return( false );
+	}
+	return( true );
+}
+
+bool CServer::GuardOnDeny( DWORD dwIP )
+{
+	// Called whenever the guard rejects a connection. Counts the rejects and bans
+	// the ip once GUARDBANLIMIT is reached. RETURN: true if the ip just got banned.
+	if ( dwIP == 0 )
+		return( false );
+
+	DWORD dwNow = g_World.GetTime();
+	int i = _GuardNetFind( m_GuardNet, GUARD_NET_MAX, dwIP );
+	if ( i < 0 )
+	{
+		for ( i = 0; i < GUARD_NET_MAX; i++ )
+		{
+			if ( ! m_GuardNet[i].m_dwIP )
+				break;
+		}
+		if ( i >= GUARD_NET_MAX )	// table full: recycle the oldest entry
+		{
+			i = 0;
+			for ( int j = 1; j < GUARD_NET_MAX; j++ )
+			{
+				if ( m_GuardNet[j].m_dwLastLog < m_GuardNet[i].m_dwLastLog )
+					i = j;
+			}
+		}
+		m_GuardNet[i].m_dwIP = dwIP;
+		m_GuardNet[i].m_dwBanUntil = 0;
+		m_GuardNet[i].m_dwLastLog = 0;
+		m_GuardNet[i].m_iDenyQty = 0;
+	}
+
+	m_GuardNet[i].m_iDenyQty ++;
+
+	if ( ! m_iGuardBanTime || m_iGuardBanLimit <= 0 ||
+		m_GuardNet[i].m_iDenyQty < m_iGuardBanLimit || m_GuardNet[i].m_dwBanUntil )
+	{
+		return( false );
+	}
+
+	m_GuardNet[i].m_dwBanUntil = dwNow + ((DWORD) m_iGuardBanTime) * 60 * TICK_PER_SEC;
+	in_addr addrBan;
+	addrBan.s_addr = dwIP;
+	g_Log.Event( LOGM_CLIENTS_LOG | LOGL_ERROR, "GUARD-BAN %s denies=%d for %d min (further connections are dropped silently)\n",
+		inet_ntoa( addrBan ), m_GuardNet[i].m_iDenyQty, m_iGuardBanTime );
+	return( true );
+}
+
+bool CServer::GuardLogAllow( DWORD dwIP )
+{
+	// Rate limit of the guard log lines: at most one line per GUARDLOGRATE seconds
+	// for the same ip. GUARDLOGRATE = 0 disables the limit.
+	if ( ! m_iGuardLogRate )
+		return( true );
+
+	DWORD dwNow = g_World.GetTime();
+	int i = _GuardNetFind( m_GuardNet, GUARD_NET_MAX, dwIP );
+	if ( i < 0 )
+		return( true );	// no record yet (created by GuardOnDeny)
+
+	if ( m_GuardNet[i].m_dwLastLog &&
+		( dwNow - m_GuardNet[i].m_dwLastLog ) < ((DWORD) m_iGuardLogRate) * TICK_PER_SEC )
+	{
+		return( false );
+	}
+	m_GuardNet[i].m_dwLastLog = dwNow;
+	return( true );
+}
+
 void CServer::Shutdown( int iMinutes ) // If shutdown is initialized
 {
 	if ( iMinutes == 0 )
@@ -1583,6 +1698,7 @@ enum SC_TYPE
 	SC_BANKMAXWEIGHT,
 	SC_CHANGEFILES,			// m_sChangedBaseDir
 	SC_CHARTAGS,					// m_fCharTags
+	SC_CLIENTGUARD,		// m_iClientGuard
 	SC_CLIENTLINGER,
 	SC_CLIENTMAX,			// m_nClientsMax
 	SC_CLIENTS,
@@ -1603,8 +1719,22 @@ enum SC_TYPE
 	SC_FREESHARD,
 	SC_FREEZERESTARTTIME,		// m_iFreezeRestartTime
 	SC_GAMEMINUTELENGTH,			// m_iGameMinuteLength
+	SC_GUARDBANLIMIT,
+	SC_GUARDBANTIME,
+	SC_GUARDBLOCKOFFICIAL,
+	SC_GUARDEXTRAPKT,
+	SC_GUARDHANDSHAKE,
 	SC_GUARDLINGER,			// m_iGuardLingerTime
+	SC_GUARDLOG,
+	SC_GUARDLOGRATE,
+	SC_GUARDPACKETDENY,
+	SC_GUARDPACKETLEN,
+	SC_GUARDSCORE,
+	SC_GUARDSCORELIMIT,
 	SC_GUARDSINSTANTKILL,
+	SC_GUARDWALKACT,
+	SC_GUARDWALKCODE,
+	SC_GUARDWALKMAX,
 	SC_GUESTS,
 	SC_HEARALL,
 	SC_HELPINGCRIMINALSISACRIME,	// m_fHelpingCriminalsIsACrime
@@ -1674,6 +1804,7 @@ const TCHAR * CServer::sm_KeyTable[SC_QTY] =
 	"BANKMAXWEIGHT",
 	"CHANGEFILES",			// m_sChangedBaseDir
 	"CHARTAGS",					// m_fCharTags
+	"CLIENTGUARD",
 	"CLIENTLINGER",
 	"CLIENTMAX",			// m_nClientsMax
 	"CLIENTS",
@@ -1694,8 +1825,22 @@ const TCHAR * CServer::sm_KeyTable[SC_QTY] =
 	"FREESHARD",
 	"FREEZERESTARTTIME",		// m_iFreezeRestartTime
 	"GAMEMINUTELENGTH",			// m_iGameMinuteLength
+	"GUARDBANLIMIT",
+	"GUARDBANTIME",
+	"GUARDBLOCKOFFICIAL",
+	"GUARDEXTRAPKT",
+	"GUARDHANDSHAKE",
 	"GUARDLINGER",			// m_iGuardLingerTime
+	"GUARDLOG",
+	"GUARDLOGRATE",
+	"GUARDPACKETDENY",
+	"GUARDPACKETLEN",
+	"GUARDSCORE",
+	"GUARDSCORELIMIT",
 	"GUARDSINSTANTKILL",
+	"GUARDWALKACT",
+	"GUARDWALKCODE",
+	"GUARDWALKMAX",
 	"GUESTS",
 	"HEARALL",
 	"HELPINGCRIMINALSISACRIME",	// m_fHelpingCriminalsIsACrime
@@ -1840,6 +1985,62 @@ bool CServer::r_LoadVal( CScript &s )
 		break;
 	case SC_GAMEMINUTELENGTH:
 		m_iGameMinuteLength = s.GetArgVal();	// TICK_PER_SEC
+		break;
+	case SC_CLIENTGUARD:
+		m_iClientGuard = s.GetArgVal();
+		break;
+	case SC_GUARDLOG:
+		m_iGuardLog = s.GetArgVal();
+		break;
+	case SC_GUARDLOGRATE:
+		m_iGuardLogRate = s.GetArgVal();
+		break;
+	case SC_GUARDEXTRAPKT:
+		m_iGuardExtraPkt = s.GetArgVal();
+		break;
+	case SC_GUARDHANDSHAKE:
+		m_iGuardHandshake = s.GetArgVal();
+		break;
+	case SC_GUARDPACKETLEN:
+		m_iGuardPacketLen = s.GetArgVal();
+		break;
+	case SC_GUARDPACKETDENY:
+		m_iGuardPacketDeny = s.GetArgVal();
+		break;
+	case SC_GUARDSCORE:
+		m_iGuardScore = s.GetArgVal();
+		break;
+	case SC_GUARDSCORELIMIT:
+		m_iGuardScoreLimit = s.GetArgVal();
+		break;
+	case SC_GUARDBANLIMIT:
+		m_iGuardBanLimit = s.GetArgVal();
+		break;
+	case SC_GUARDBANTIME:
+		m_iGuardBanTime = s.GetArgVal();
+		break;
+	case SC_GUARDBLOCKOFFICIAL:
+		// walk11: 1 = deny the official client.exe (big endian seed), 0 = let it in.
+		m_iGuardBlockOfficial = ( s.GetArgVal() != 0 ) ? 1 : 0;
+		break;
+	case SC_GUARDWALKCODE:
+		m_iGuardWalkCode = s.GetArgVal();
+		break;
+	case SC_GUARDWALKMAX:
+		// walk9: steps allowed inside one 10 s window. clamp to a sane range so a typo in
+		// the ini can not disable the speed check or ban every normal player.
+		m_iGuardWalkMax = s.GetArgVal();
+		if ( m_iGuardWalkMax < 50 )
+			m_iGuardWalkMax = 50;
+		if ( m_iGuardWalkMax > 1000 )
+			m_iGuardWalkMax = 1000;
+		break;
+	case SC_GUARDWALKACT:
+		m_iGuardWalkAct = s.GetArgVal();
+		if ( m_iGuardWalkAct < 1 )
+			m_iGuardWalkAct = 1;
+		if ( m_iGuardWalkAct > 4 )
+			m_iGuardWalkAct = 4;
 		break;
 	case SC_GUARDLINGER:
 		m_iGuardLingerTime = s.GetArgVal() * 60 * TICK_PER_SEC;
@@ -2205,6 +2406,51 @@ do_freeserver:
 		break;
 	case SC_GAMEMINUTELENGTH:
 		sVal.FormatVal( m_iGameMinuteLength );	// TICK_PER_SEC
+		break;
+	case SC_CLIENTGUARD:
+		sVal.FormatVal( m_iClientGuard );
+		break;
+	case SC_GUARDLOG:
+		sVal.FormatVal( m_iGuardLog );
+		break;
+	case SC_GUARDLOGRATE:
+		sVal.FormatVal( m_iGuardLogRate );
+		break;
+	case SC_GUARDEXTRAPKT:
+		sVal.FormatVal( m_iGuardExtraPkt );
+		break;
+	case SC_GUARDHANDSHAKE:
+		sVal.FormatVal( m_iGuardHandshake );
+		break;
+	case SC_GUARDPACKETLEN:
+		sVal.FormatVal( m_iGuardPacketLen );
+		break;
+	case SC_GUARDPACKETDENY:
+		sVal.FormatVal( m_iGuardPacketDeny );
+		break;
+	case SC_GUARDSCORE:
+		sVal.FormatVal( m_iGuardScore );
+		break;
+	case SC_GUARDSCORELIMIT:
+		sVal.FormatVal( m_iGuardScoreLimit );
+		break;
+	case SC_GUARDBANLIMIT:
+		sVal.FormatVal( m_iGuardBanLimit );
+		break;
+	case SC_GUARDBANTIME:
+		sVal.FormatVal( m_iGuardBanTime );
+		break;
+	case SC_GUARDBLOCKOFFICIAL:
+		sVal.FormatVal( m_iGuardBlockOfficial );
+		break;
+	case SC_GUARDWALKCODE:
+		sVal.FormatVal( m_iGuardWalkCode );
+		break;
+	case SC_GUARDWALKMAX:
+		sVal.FormatVal( m_iGuardWalkMax );
+		break;
+	case SC_GUARDWALKACT:
+		sVal.FormatVal( m_iGuardWalkAct );
 		break;
 	case SC_GUARDLINGER:
 		sVal.FormatVal( m_iGuardLingerTime / (60*TICK_PER_SEC));
@@ -2906,6 +3152,14 @@ void CServer::SocketsReceive() // Check for messages from the clients
 		{
 			// NOTE: Client_addr might be invalid.
 			g_Log.Event( LOGL_FATAL, "Failed at client connection to '%s'(?)\n", inet_ntoa( client_addr.sin_addr ));
+			return;
+		}
+
+		if ( GuardIsBanned( client_addr.sin_addr.s_addr ))
+		{
+			// this ip already failed the guard: close the socket right away.
+			// no CClient is created, no data is ever read, no log line is written.
+			CGSocket sock( hSocketClient );
 			return;
 		}
 

@@ -484,6 +484,14 @@ protected:
 public:
 	// Timer
 #define TICK_PER_SEC 10
+// guard walk: CrossUO keeps only 5 fast walk keys (CFastWalkStack::m_Keys[0..4]),
+// so the server side key stack must not grow past that or the client runs dry.
+#define GUARD_WALK_KEYS 5
+// walk8: a CrossUO client echoes 0 while its own key stack is empty (GetValue() returns 0).
+// The first step after entering the world always hits that, so a few zero echos in a row are
+// normal. Only a client that keeps echoing 0 (walking far faster than the server refills one
+// key per tick) falls through to the cheat path.
+#define GUARD_WALK_ZERO_SLACK 10
 	virtual void SetTimeout( int iDelayInTicks );
 	bool IsTimerSet() const
 	{
@@ -1104,6 +1112,15 @@ private:
 	int		m_Walk_InvalidEchos;
 	int		m_Walk_CodeQty;
 
+	// guard walk: fastwalk key echo + walk rate (anti speed hack / speed gear)
+	int		m_iGuardWalkMiss;		// consecutive walk packets whose key was not in our stack
+	int		m_iGuardWalkZero;		// consecutive walk packets that echoed 0 (client stack empty)
+	int		m_iGuardWalkSeen;		// walk packets seen since the key stack was primed
+	DWORD	m_dwGuardWalkWin;		// world time the current speed window started
+	int		m_iGuardWalkSteps;		// steps counted inside the current speed window
+	int		m_iGuardWalkOver;		// speed windows that already exceeded the limit
+	DWORD	m_dwGuardWalkLast;		// world time of the last walk step (active span end point)
+
 	CAccount * m_pAccount;		// The account name. we logged in on
 public:
 
@@ -1194,6 +1211,9 @@ private:
 
 	// encrypt/decrypt stuff.
 	CCrypt m_Crypt;			// Client source communications are always encrypted.
+	bool m_bGuardChecked;	// guard D0: first packet already inspected for this connection.
+	bool m_bGuardDenied;	// guard: this connection was rejected, stay silent from now on.
+	bool m_bConnLogged;		// "Client connected" already written (guard rejects stay silent).
 	static CCompressTree sm_xComp;
 	bool m_fGameServer;		// compress the output. (not a login server)
 
@@ -1215,6 +1235,7 @@ private:
 
 	bool IsBlockedIP() const;
 
+	void xLogConnectOnce();		// write the "Client connected" log line once the connection is accepted.
 	// Profiling overloads.
 	int Send( const void * pData, int len );
 	int Receive( void * pData, int len, int flags = 0 );
@@ -1331,6 +1352,11 @@ private:
 	void Event_ChatButton(const NCHAR * pszName); // Client's chat button was pressed
 	void Event_ChatText(const char * pszLang, const NCHAR * pszText, int len); // Text from a client
 	bool Event_WalkingCheck(UINT dwEcho);
+	// guard walk: 0 = no guard, 1 = observe (log only), 2 = enforce
+	int  GuardWalkCheck(UINT dwEcho);		// fastwalk key echo. 0 = pass, 1 = drop step, 2 = kill.
+	void GuardWalkBadPacket(const char * pszWhy);	// malformed walk packet (wrong length for this client).
+	void GuardWalkRate();			// step rate window (speed hack / speed gear).
+	void GuardWalkPenalty(DWORD dwIP);	// "GUARDWALKACT": message / jail / kick / ban ip.
 
 public:
 	bool Event_DoubleClick( CObjUID uid, bool fMacro, bool fTestTouch );
@@ -4591,7 +4617,10 @@ public:
 class CSector : public CScriptObj	// square region of the world.
 {
 	// A square region of the world. ex: MAP0.MUL Dungeon Sectors are 256 by 256 meters
-#define SECTOR_TICK_PERIOD (TICK_PER_SEC/4) // length of a pulse.
+// One pulse per server tick (100ms) instead of every 200ms: NPC movement, follower catch-up and
+// combat reflexes are all driven from here, and a 200ms pulse capped every server-driven mobile at
+// 5 tiles/s - slower than a running player, which is why followers never actually closed the gap.
+#define SECTOR_TICK_PERIOD (TICK_PER_SEC/10) // length of a pulse.
 
 private:
 	static const TCHAR * sm_KeyTable[];
@@ -5675,6 +5704,33 @@ public:
 	int	 m_iPlayerKarmaNeutral;	// How much bad karma makes a player neutral?
 	int	 m_iPlayerKarmaEvil;
 	int	 m_iGuardLingerTime;	// How long do guards linger about.
+	int	 m_iClientGuard;		// "CLIENTGUARD" master switch for client admission guard.
+	int	 m_iGuardLog;			// "GUARDLOG" write guard log lines.
+	int	 m_iGuardExtraPkt;		// "GUARDEXTRAPKT" 0=ignore 1=log 0xA8-then-149B extra packet signature.
+	int	 m_iGuardHandshake;		// "GUARDHANDSHAKE" handshake strictness level.
+	int	 m_iGuardPacketLen;		// "GUARDPACKETLEN" validate known packet lengths.
+	int	 m_iGuardPacketDeny;		// "GUARDPACKETDENY" deny unknown packet instead of ignoring.
+	int	 m_iGuardScore;			// "GUARDSCORE" current suspicion score step.
+	int	 m_iGuardScoreLimit;		// "GUARDSCORELIMIT" score that triggers warning.
+	int	 m_iGuardBanLimit;		// "GUARDBANLIMIT" score that triggers temporary ban.
+	int	 m_iGuardBanTime;		// "GUARDBANTIME" temporary ban minutes.
+	int	 m_iGuardBlockOfficial;	// "GUARDBLOCKOFFICIAL" 1 = deny the official client.exe, 0 = allow it.
+	int	 m_iGuardLogRate;		// "GUARDLOGRATE" seconds between two guard log lines for the same ip (0 = unlimited).
+	int	 m_iGuardWalkCode;		// "GUARDWALKCODE" 0=off 1=warn(log only) 2=enforce
+	int	 m_iGuardWalkMax;		// "GUARDWALKMAX" max steps per 10 s window (speed gear limit)
+	int	 m_iGuardWalkAct;		// "GUARDWALKACT" enforce action 1=msg 2=jail 3=kick 4=ban ip
+
+	// in-memory guard ban table: once an ip is rejected by the guard it is dropped
+	// at accept() time without touching the client data or writing any log line.
+	enum { GUARD_NET_MAX = 256 };
+	struct CGuardNetRec
+	{
+		DWORD m_dwIP;
+		DWORD m_dwBanUntil;		// world time when the ban expires, 0 = not banned
+		DWORD m_dwLastLog;		// world time of the last guard log line
+		int   m_iDenyQty;		// how many times the guard rejected this ip
+	};
+	CGuardNetRec m_GuardNet[GUARD_NET_MAX];
 	int  m_iCriminalTimer;		// How many minutes are criminals flagged for?
 	int  m_iHitpointPercentOnRez;// How many hitpoints do they get when they are rez'd?
 	bool m_fLootingIsACrime;	// Looting a blue corpse is bad.
@@ -5791,6 +5847,11 @@ private:
 public:
 	bool CheckLogIPBlocked( in_addr IP, bool fPreAccept );
 	bool SetLogIPBlock( const TCHAR * pszIP, bool fBlock );
+
+	// client admission guard: per-ip deny ban and log rate limiting
+	bool GuardIsBanned( DWORD dwIP );
+	bool GuardOnDeny( DWORD dwIP );		// returns true if this ip has just been banned
+	bool GuardLogAllow( DWORD dwIP );	// rate limit of the guard log lines
 
 	bool SocketsInit(); // Initialize sockets
 	void SocketsReceive();

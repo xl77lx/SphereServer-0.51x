@@ -18,6 +18,9 @@ CClient::CClient( SOCKET client ) : CGSocket( client )
 	m_pChar = NULL;
 	m_pAccount = NULL;
 	m_Crypt.SetClientVersion( g_Serv.m_ClientVersion.GetClientVersion());
+	m_bGuardChecked = false;	// guard D0 not yet run for this connection.
+	m_bGuardDenied = false;		// guard reject will silence this connection.
+	m_bConnLogged = false;		// "Client connected" is deferred until the guard lets it through.
 
 	m_fGameServer = false;	// act like a login server first.
 	m_pGMPage = NULL;
@@ -39,6 +42,13 @@ CClient::CClient( SOCKET client ) : CGSocket( client )
 	memset( m_Walk_LIFO, 0, sizeof( m_Walk_LIFO ));	// Initialize the fast walk killer stuff
 	m_Walk_InvalidEchos = 0;
 	m_Walk_CodeQty = -1;	// how many valid codes in here ?
+	m_iGuardWalkMiss = 0;	// guard walk: key echo misses
+	m_iGuardWalkZero = 0;	// guard walk: consecutive "stack empty" (echo 0) packets
+	m_iGuardWalkSeen = 0;
+	m_dwGuardWalkWin = 0;
+	m_iGuardWalkSteps = 0;
+	m_iGuardWalkOver = 0;
+	m_dwGuardWalkLast = 0;	// guard walk: tick of the last counted step
 
 	m_LastPick = 0;
 
@@ -48,17 +58,33 @@ CClient::CClient( SOCKET client ) : CGSocket( client )
 	struct sockaddr_in Name;
 	GetPeerName( &Name );
 
-	if ( Name.sin_addr.s_addr != g_Serv.m_BackTask.m_RegisterIP.s_addr )
-	{
-		g_Log.Event( LOGM_CLIENTS_LOG, "%x:Client connected [Total:%i] from '%s'.\n",
-			GetSocket(), g_Serv.StatGet( SERV_STAT_CLIENTS ), inet_ntoa( Name.sin_addr ));
-	}
+	// NOTE: the "Client connected" line is written by xLogConnectOnce() once the
+	// connection survives the guard check. Rejected clients therefore leave no
+	// trace at all and cannot flood the console by reconnecting in a loop.
 
 	DEBUG_CHECK( g_Serv.StatGet( SERV_STAT_CLIENTS ) == g_Serv.m_Clients.GetCount());
 
 	// disable NAGLE algorythm for data compression/coalescing. Send as fast as we can. we handle packing ourselves.
 	BOOL nbool=TRUE;
 	SetSockOpt( TCP_NODELAY, &nbool, sizeof(BOOL), IPPROTO_TCP );
+}
+
+void CClient::xLogConnectOnce()
+{
+	// Write the "Client connected" line exactly once, and only for clients that
+	// passed the guard. Guard-rejected clients keep the console clean.
+	if ( m_bConnLogged )
+		return;
+	m_bConnLogged = true;
+
+	struct sockaddr_in Name;
+	if ( GetPeerName( &Name ))	// non-zero = failure
+		return;
+	if ( Name.sin_addr.s_addr == g_Serv.m_BackTask.m_RegisterIP.s_addr )
+		return;
+
+	g_Log.Event( LOGM_CLIENTS_LOG, "%x:Client connected [Total:%i] from '%s'.\n",
+		GetSocket(), g_Serv.StatGet( SERV_STAT_CLIENTS ), inet_ntoa( Name.sin_addr ));
 }
 
 bool CClient::CanInstantLogOut() const
@@ -113,7 +139,7 @@ CClient::~CClient()
 
 	struct sockaddr_in Name;
 	GetPeerName( &Name );
-	if ( Name.sin_addr.s_addr != g_Serv.m_BackTask.m_RegisterIP.s_addr )
+	if ( m_bConnLogged && Name.sin_addr.s_addr != g_Serv.m_BackTask.m_RegisterIP.s_addr )
 	{
 		g_Log.Event( LOGM_CLIENTS_LOG, "%x:Client disconnected [Total:%i]\n", GetSocket(), g_Serv.StatGet(SERV_STAT_CLIENTS));
 	}

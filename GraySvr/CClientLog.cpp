@@ -194,6 +194,308 @@ bool CClient::IsBlockedIP() const
 	return( g_Serv.CheckLogIPBlocked( Name.sin_addr, false ));
 }
 
+// ===== client admission guard helpers =====
+
+static bool _GuardIsPrivateIPv4( UINT uAddr )
+{
+	// 10/8, 127/8, 172.16/12, 192.168/16, 169.254/16
+	BYTE a = (BYTE)( uAddr >> 24 );
+	BYTE b = (BYTE)( uAddr >> 16 );
+	if ( a == 10 )
+		return( true );
+	if ( a == 127 )
+		return( true );
+	if ( a == 172 && b >= 16 && b <= 31 )
+		return( true );
+	if ( a == 192 && b == 168 )
+		return( true );
+	if ( a == 169 && b == 254 )
+		return( true );
+	return( false );
+}
+
+static void _GuardLogLine( const char * pszLine )
+{
+	// append to guard_seed.log in the server working dir. never touches sphere*.log
+	FILE * fp = fopen( "guard_seed.log", "a" );
+	if ( fp == NULL )
+		return;
+	SYSTEMTIME st;
+	GetLocalTime( &st );
+	fprintf( fp, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n",
+		st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, pszLine );
+	fclose( fp );
+}
+
+static void _GuardWalkLogLine( const char * pszLine )
+{
+	// append to guard_walk.log in the server working dir. never touches sphere*.log
+	FILE * fp = fopen( "guard_walk.log", "a" );
+	if ( fp == NULL )
+		return;
+	SYSTEMTIME st;
+	GetLocalTime( &st );
+	fprintf( fp, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n",
+		st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, pszLine );
+	fclose( fp );
+}
+
+static void _GuardWalkPeer( CClient * pClient, char * pszBuf, DWORD * pdwIP )
+{
+	struct sockaddr_in Name;
+	strcpy( pszBuf, "unknown" );
+	*pdwIP = 0;
+	if ( pClient->GetPeerName( &Name ) != 0 )
+		return;
+	*pdwIP = Name.sin_addr.s_addr;
+	const BYTE * pIP = (const BYTE*) &Name.sin_addr.s_addr;
+	sprintf( pszBuf, "%u.%u.%u.%u:%u", pIP[0], pIP[1], pIP[2], pIP[3], ntohs( Name.sin_port ));
+}
+
+// ===== guard walk B/2: walk packet format for a 1.26+ client =====
+// a 1.26 client must send the 7 byte walk packet (dir/count + fastwalk key).
+// a client that only sends the 3 byte 0x02 packet is the old (or faked) protocol.
+void CClient::GuardWalkBadPacket( const char * pszWhy )
+{
+	if ( ! g_Serv.m_iClientGuard || g_Serv.m_iGuardWalkCode <= 0 )
+		return;
+
+	char szPeer[64];
+	DWORD dwIP = 0;
+	_GuardWalkPeer( this, szPeer, &dwIP );
+
+	char szLine[340];
+	sprintf( szLine, "GUARD-WALK-BADLEN peer=%s why=%s len=%d need=%d mode=%d",
+		szPeer, pszWhy, m_bin_len, (int) sizeof( m_bin.Walk_v26 ), g_Serv.m_iGuardWalkCode );
+	_GuardWalkLogLine( szLine );
+	g_Log.Event( LOGL_EVENT, "%s\n", szLine );
+
+	if ( g_Serv.m_iGuardWalkCode >= 2 && dwIP )
+		g_Serv.GuardOnDeny( dwIP );
+}
+
+// ===== guard walk C: fastwalk key echo =====
+// the server hands out a stack of random keys (0xBF 0x0001 prime + one key per tick).
+// a stock 1.26 client echoes exactly one key of that stack with every walk packet and
+// the key is consumed from the stack. the server refills one key per main loop tick,
+// so the stack only stays filled while the client walks at (roughly) the allowed rate.
+// a client that walks faster than that runs out of keys and starts echoing 0 or an
+// unknown value -> this is what a speed hack (speed gear / e.g. "????") produces.
+// RETURN: 0 = pass, 1 = drop this step only, 2 = kill the connection.
+int CClient::GuardWalkCheck( UINT dwEcho )
+{
+	if ( ! g_Serv.m_iClientGuard || g_Serv.m_iGuardWalkCode <= 0 )
+		return( 0 );
+	if ( m_Crypt.GetClientVersion() < 12600 )
+		return( 0 );
+	if ( m_pChar == NULL )
+		return( 0 );
+
+	// the key goes out in host order but the client sends it back with WriteUInt32BE,
+	// so the 4 bytes arrive swapped on the wire -> undo that before comparing.
+	UINT dwRawEcho = dwEcho;		// keep the on-wire value for the log
+	dwEcho = ( dwEcho >> 24 )
+		| (( dwEcho >> 8 ) & 0x0000FF00 )
+		| (( dwEcho << 8 ) & 0x00FF0000 )
+		| ( dwEcho << 24 );
+
+	if ( m_Walk_CodeQty < 0 )
+	{
+		m_Walk_InvalidEchos = 0;
+		m_iGuardWalkMiss = 0;
+		m_iGuardWalkZero = 0;
+		m_iGuardWalkSeen = 0;
+		addWalkCode( EXTDATA_WalkCode_Prime, GUARD_WALK_KEYS );
+	}
+
+	m_iGuardWalkSeen++;
+
+	// walk8: an echo of 0 is NOT a forged key, it is CrossUO reporting an EMPTY client side
+	// stack: CFastWalkStack::GetValue() returns 0 when it has no key left. The very first
+	// step after entering the world hits exactly that, because the 0xBF 0x0001 prime can be
+	// processed after the client already queued a step. Treat a few zero echos as normal and
+	// only fall through to the cheat path when the stack stays empty (the client walks much
+	// faster than the server refills one key per tick).
+	if ( dwRawEcho == 0 )
+	{
+		m_Walk_InvalidEchos = 0;
+		if ( ++m_iGuardWalkZero <= GUARD_WALK_ZERO_SLACK )
+			return( 0 );
+	}
+	else
+	{
+		m_iGuardWalkZero = 0;
+	}
+
+	int iHit = -1;
+	for ( int i = 0; i < m_Walk_CodeQty; i++ )
+	{
+		if ( m_Walk_LIFO[i] == dwEcho )
+		{
+			iHit = i;
+			break;
+		}
+	}
+
+	if ( iHit >= 0 )
+	{
+		m_Walk_CodeQty--;
+		memmove( m_Walk_LIFO + iHit, m_Walk_LIFO + iHit + 1, ( m_Walk_CodeQty - iHit ) * sizeof( UINT ));
+		m_Walk_InvalidEchos = -1;	// at least one valid echo was seen
+		m_iGuardWalkZero = 0;		// the client side stack is healthy again
+
+		if ( m_iGuardWalkMiss > 0 )
+		{
+			char szPeer[64];
+			DWORD dwIP = 0;
+			_GuardWalkPeer( this, szPeer, &dwIP );
+			char szLine[340];
+			sprintf( szLine, "GUARD-WALK-RECOVER peer=%s qty=%d miss=%d seen=%d",
+				szPeer, m_Walk_CodeQty, m_iGuardWalkMiss, m_iGuardWalkSeen );
+			_GuardWalkLogLine( szLine );
+			g_Log.Event( LOGL_EVENT, "%s\n", szLine );
+			m_iGuardWalkMiss = 0;
+		}
+		return( 0 );
+	}
+
+	// the echoed key is not in our stack
+	m_iGuardWalkMiss++;
+
+	char szPeer[64];
+	DWORD dwIP = 0;
+	_GuardWalkPeer( this, szPeer, &dwIP );
+
+	char szLine[380];
+	sprintf( szLine, "GUARD-WALK-MISS peer=%s echo=%08X qty=%d miss=%d seen=%d mode=%d act=%s",
+		szPeer, dwRawEcho, m_Walk_CodeQty, m_iGuardWalkMiss, m_iGuardWalkSeen,
+		g_Serv.m_iGuardWalkCode, ( g_Serv.m_iGuardWalkCode == 1 ) ? "observe" : "drop" );
+	_GuardWalkLogLine( szLine );
+	g_Log.Event( LOGL_EVENT, "%s\n", szLine );
+
+	if ( g_Serv.m_iGuardWalkCode < 2 )
+		return( 0 );		// observe only: keep the normal walk flow
+
+	addPlayerWalkCancel();	// snap the client back to its real position
+
+	if ( m_iGuardWalkMiss >= 5 )	// 5 bad keys in a row: not a stock client
+	{
+		if ( dwIP )
+			g_Serv.GuardOnDeny( dwIP );
+		return( 2 );
+	}
+	return( 1 );			// drop this step, keep the connection
+}
+
+// ===== guard walk E: enforce action =====
+// GUARDWALKACT decides what happens once one 10 s window exceeds GUARDWALKMAX:
+//   1 = system message only, 2 = jail, 3 = kick the connection, 4 = ban the ip.
+// the message is always sent first so the player knows why something happened.
+void CClient::GuardWalkPenalty( DWORD dwIP )
+{
+	if ( m_pChar == NULL )
+		return;
+
+	// walk10: the message travels as raw UTF-8 bytes. the client decodes UTF-8, so a
+	// GBK literal showed up as garbage (and a UTF-8 literal would be mangled by the 936
+	// code page this project is compiled with). octal escapes keep the source pure ASCII.
+	m_pChar->SysMessage( "\347\246\201\346\255\242\344\275\277\347\224\250\345\212\240\351\200\237\350\275\257\344\273\266\054\040\350\257\267\345\205\263\351\227\255\345\217\230\351\200\237\351\275\277\350\275\256\345\220\216\347\247\273\345\212\250\343\200\202" );
+
+	switch ( g_Serv.m_iGuardWalkAct )
+	{
+	case 2:
+		m_pChar->Jail( m_pChar, true );
+		break;
+	case 3:
+		addKick( m_pChar, true );
+		break;
+	case 4:
+		if ( dwIP )
+			g_Serv.GuardOnDeny( dwIP );
+		break;
+	default:
+		break;			// 1 = system message only
+	}
+}
+
+// ===== guard walk D: step rate window (speed hack / speed gear) =====
+// the only thing a client can not lie about is the rate of the packets arriving here:
+// 0.4 s per step walking, 0.2 s per step running => 50 steps per 10 s worst case.
+// 60 steps per 10 s keeps ~20% head room for lag catch up and flags anything faster.
+void CClient::GuardWalkRate()
+{
+	if ( ! g_Serv.m_iClientGuard || g_Serv.m_iGuardWalkCode <= 0 )
+		return;
+
+	// walk6: the window now starts at the FIRST step and is expressed in milliseconds, so
+	// standing around does not dilute the rate any more (walk4/walk5 divided by the whole
+	// wall clock window and printed a meaningless rate=0/s).
+	const DWORD GUARD_WALK_WIN = 10000;   // 10 s of actual movement
+	// walk9: the limit is now a config key ("GUARDWALKMAX", default 115 = 1.15x speed gear).
+	// live calibration on the test shard (10 s window, running): 1.00x -> 100 steps,
+	// 1.15x -> 114..116, 1.23x -> 123..124, 2.00x -> ~200. strictly linear.
+	const int GUARD_WALK_MAX = g_Serv.m_iGuardWalkMax;
+
+	DWORD dwNow = GetTickCount();
+	if ( m_dwGuardWalkWin == 0 )
+	{
+		m_dwGuardWalkWin = dwNow;
+		m_iGuardWalkSteps = 0;
+		m_iGuardWalkOver = 0;
+	}
+
+	DWORD dwWin = dwNow - m_dwGuardWalkWin;
+	if ( dwWin >= GUARD_WALK_WIN )
+	{
+		// a window left open while the player stood still is not a speed sample: only
+		// windows covering at most two lengths AND carrying real movement get logged,
+		// otherwise every idle gap dumps a bogus steps=51 rate10=3 line.
+		if ( m_iGuardWalkSteps >= 5 && dwWin <= GUARD_WALK_WIN * 2 )
+		{
+			char szPeerW[64];
+			DWORD dwIPW = 0;
+			_GuardWalkPeer( this, szPeerW, &dwIPW );
+			int iRate10 = (int) ( ( (double) m_iGuardWalkSteps * 10000.0 ) / (double) dwWin );
+			char szRate[340];
+			sprintf( szRate, "GUARD-WALK-RATE peer=%s steps=%d rate10=%d win_ms=%lu max=%d mode=%d",
+				szPeerW, (int) m_iGuardWalkSteps, iRate10,
+				(unsigned long) dwWin, (int) GUARD_WALK_MAX, (int) g_Serv.m_iGuardWalkCode );
+			_GuardWalkLogLine( szRate );
+		}
+
+		m_dwGuardWalkWin = dwNow;
+		m_iGuardWalkSteps = 0;
+		m_iGuardWalkOver = 0;		// one log line per window, not per connection
+	}
+
+	m_dwGuardWalkLast = dwNow;
+	if ( ++m_iGuardWalkSteps <= GUARD_WALK_MAX )
+		return;
+	if ( m_iGuardWalkOver > 0 )
+		return;		// already reported this window
+	m_iGuardWalkOver++;
+
+	char szPeer[64];
+	DWORD dwIP = 0;
+	_GuardWalkPeer( this, szPeer, &dwIP );
+
+	char szLine[340];
+	sprintf( szLine, "GUARD-WALK-SPEED peer=%s steps=%d win=%dms rate10=%d max=%d mode=%d act=%s",
+		szPeer, (int) m_iGuardWalkSteps, (int) GUARD_WALK_WIN,
+		(int) ( ( (double) m_iGuardWalkSteps * 10000.0 ) / ( (double) ( dwNow - m_dwGuardWalkWin + 1 ) ) ),
+		(int) GUARD_WALK_MAX, g_Serv.m_iGuardWalkCode,
+		( g_Serv.m_iGuardWalkCode < 2 ) ? "warn" :
+		( ( g_Serv.m_iGuardWalkAct == 2 ) ? "jail" :
+		  ( ( g_Serv.m_iGuardWalkAct == 3 ) ? "kick" :
+			( ( g_Serv.m_iGuardWalkAct == 4 ) ? "ban" : "msg" ))));
+	_GuardWalkLogLine( szLine );
+	g_Log.Event( LOGL_EVENT, "%s\n", szLine );
+
+	// GUARDWALKCODE: 0 = off, 1 = warn (log only), 2 = enforce via GUARDWALKACT.
+	if ( g_Serv.m_iGuardWalkCode >= 2 )
+		GuardWalkPenalty( dwIP );
+}
+
 bool CClient::OnAutoServerRegisterRx( BYTE * pData, int len )
 {
 	// RETURN: false = dump the client.
@@ -462,6 +764,86 @@ bool CClient::xRecvData() // Receive message from client
 			return( false );
 		}
 
+		// ===== guard D0: seed byte order of the 66-byte first packet =====
+		// official client writes the seed big endian, CrossUO writes it little endian.
+		// only meaningful when the client ip is a private/lan address.
+		// NOTE: "count" is the byte count of this single recv() call, which may be
+		// smaller than 66 when TCP splits the packet. So the verdict is taken on the
+		// first received chunk of >= 4 bytes, and only once per connection.
+		if ( g_Serv.m_iClientGuard && ! m_bGuardChecked && count >= 4 )
+		{
+			m_bGuardChecked = true;
+			// both clients put the 4-byte seed at m_Raw[0..3] (no 0x80 prefix, verified by relay capture):
+			//   official client.exe -> c0 a8 ad 01 (client ip, big endian)
+			//   CrossUO CUO32/64     -> 01 ad a8 c0 (client ip, little endian)
+			UINT uSeedBE = ((UINT) m_bin.m_Raw[0] << 24) | ((UINT) m_bin.m_Raw[1] << 16)
+						 | ((UINT) m_bin.m_Raw[2] << 8)  |  (UINT) m_bin.m_Raw[3];
+			UINT uSeedLE = ((UINT) m_bin.m_Raw[3] << 24) | ((UINT) m_bin.m_Raw[2] << 16)
+						 | ((UINT) m_bin.m_Raw[1] << 8)  |  (UINT) m_bin.m_Raw[0];
+			bool fBE = _GuardIsPrivateIPv4( uSeedBE );
+			bool fLE = _GuardIsPrivateIPv4( uSeedLE );
+
+			int iVerdict = 0;	// 0=undetermined 1=official(BE private) 2=CUO(LE private) 3=both
+			if ( fBE && fLE )
+				iVerdict = 3;
+			else if ( fBE )
+				iVerdict = 1;
+			else if ( fLE )
+				iVerdict = 2;
+
+			char szPeer[64];
+			strcpy( szPeer, "unknown" );
+			struct sockaddr_in Name;
+			DWORD dwPeerIP = 0;	// network byte order, 0 = unknown
+			if ( GetPeerName( &Name ) == 0 )
+			{
+				dwPeerIP = Name.sin_addr.s_addr;
+				BYTE * pIP = (BYTE*) &Name.sin_addr.s_addr;
+				sprintf( szPeer, "%u.%u.%u.%u:%u", pIP[0], pIP[1], pIP[2], pIP[3], ntohs( Name.sin_port ));
+			}
+
+			bool fDeny = false;
+			const char * pszAct = "allow";
+
+			// walk12: GUARDBLOCKOFFICIAL is the ONLY admission switch, the seed order
+			// selector was removed so there is exactly one 0/1 knob:
+			//   1 = the official client.exe is denied, CrossUO is allowed
+			//   0 = every client is allowed
+			// verdict=3 means both byte orders look private (loopback / same lan), the
+			// two clients can not be told apart there, so it is never denied.
+			if ( g_Serv.m_iGuardBlockOfficial && iVerdict == 1 )
+			{
+				fDeny = true;
+				pszAct = "DENY-official-client";
+			}
+
+			if ( fDeny )
+			{
+				// count the deny first so a banned ip is dropped at accept() time from
+				// now on (no new CClient, no recv, no log line).
+				g_Serv.GuardOnDeny( dwPeerIP );
+			}
+
+			if ( g_Serv.m_iGuardLog && g_Serv.GuardLogAllow( dwPeerIP ))
+			{
+				char szLine[360];
+				sprintf( szLine, "GUARD-D0 peer=%s cnt=%d raw=%02X%02X%02X%02X BE=%08X(%s) LE=%08X(%s) verdict=%d block=%d act=%s",
+					szPeer, count, m_bin.m_Raw[0], m_bin.m_Raw[1], m_bin.m_Raw[2], m_bin.m_Raw[3],
+					uSeedBE, fBE ? "private" : "public",
+					uSeedLE, fLE ? "private" : "public",
+					iVerdict, g_Serv.m_iGuardBlockOfficial, pszAct );
+				_GuardLogLine( szLine );
+				g_Log.Event( LOGL_EVENT, "%s\n", szLine );
+			}
+
+			if ( fDeny )
+			{
+				// D0 stage: drop immediately, do not send 0xA8 server list.
+				return( false );
+			}
+		}
+
+		xLogConnectOnce();	// connection survived the guard: log it (once)
 		xProcess( true );
 	}
 

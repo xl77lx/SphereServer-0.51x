@@ -2985,7 +2985,8 @@ bool CClient::addWalkCode( EXTDATA_TYPE iType, int iCodes )
 
 	if ( m_Crypt.GetClientVersion() < 12600 )
 		return false;
-	if ( ! ( g_Serv.m_wDebugFlags & DEBUGF_WALKCODES ))
+	// guard walk: GUARDWALKCODE drives the same key stack when the debug flag is off.
+	if ( ! ( g_Serv.m_wDebugFlags & DEBUGF_WALKCODES ) && g_Serv.m_iGuardWalkCode <= 0 )
 		return( false );
 
 	if ( iType == 2 )
@@ -2993,7 +2994,8 @@ bool CClient::addWalkCode( EXTDATA_TYPE iType, int iCodes )
 		if ( m_Walk_InvalidEchos >= 0 )
 			return false;					// they are stuck til they give a valid echo!
 		// On a timer tick call this.
-		if ( m_Walk_CodeQty >= COUNTOF(m_Walk_LIFO))	// They are appearently not moving fast.
+		// guard walk: stop at the depth the client can actually hold (5 slots).
+		if ( m_Walk_CodeQty >= GUARD_WALK_KEYS )	// They are appearently not moving fast.
 			return false;
 	}
 	else
@@ -3003,7 +3005,7 @@ bool CClient::addWalkCode( EXTDATA_TYPE iType, int iCodes )
 		m_Walk_CodeQty = 0;
 	}
 
-	ASSERT( iCodes <= COUNTOF(m_Walk_LIFO));
+	ASSERT( iCodes <= GUARD_WALK_KEYS);
 
 	// make a new code and send it out
 	CCommand cmd;
@@ -3013,7 +3015,7 @@ bool CClient::addWalkCode( EXTDATA_TYPE iType, int iCodes )
 	int len = (sizeof(cmd.ExtData) - sizeof(cmd.ExtData.m_data));
 	UINT * pdwCodes = (UINT*)(cmd.ExtData.m_data);
 
-	for ( int i=0; i < iCodes && m_Walk_CodeQty < COUNTOF(m_Walk_LIFO); m_Walk_CodeQty++, i++ )
+	for ( int i=0; i < iCodes && m_Walk_CodeQty < GUARD_WALK_KEYS; m_Walk_CodeQty++, i++ )
 	{
 		UINT dwCode = 0x88ca0000 + GetRandVal( 0xffff );
 		m_Walk_LIFO[m_Walk_CodeQty] = dwCode;
