@@ -120,8 +120,8 @@ NOTO_TYPE CChar::GetNotoFlag( const CChar * pCharViewer, bool fAllowIncog ) cons
 
 	if ( this != pCharViewer ) // Am I checking myself?
 	{
-		if ( NPC_IsOwnedBy( pCharViewer, false ))	// All pets are neutral to their owners.
-			return( NOTO_NEUTRAL );
+		if ( NPC_IsOwnedBy( pCharViewer, false ))	// My own pets / hirelings show as friendly (blue) to me.
+			return( NOTO_GOOD );
 
 		// If they saw me commit a crime or I am their aggressor then
 		// criminal to just them.

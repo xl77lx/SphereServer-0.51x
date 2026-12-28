@@ -441,6 +441,42 @@ bool CChar::NPC_SetOwner( const CChar * pChar )
 	m_Home.Init();	// No longer homed.
 	Memory_AddObjTypes( pChar, MEMORY_IPET );
 
+	// Hireling display name: prefix + class name + (owner name).
+	// Template NAME comes from script text (UTF-8); legacy name packets use local ANSI (CP936),
+	// so convert the template part to GBK before composing the display name.
+	if ( m_pDef != NULL && m_pDef->GetHireDayWage() > 0 )
+	{
+		LPCTSTR pszTpl = GetBase()->GetName();
+		CGString sTpl;
+		if ( pszTpl != NULL && *pszTpl != '\0' )
+		{
+			int iNeed = ::MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pszTpl, -1, NULL, 0 );
+			if ( iNeed > 0 )
+			{
+				WCHAR * pwBuf = new WCHAR[iNeed];
+				if ( ::MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pszTpl, -1, pwBuf, iNeed ) > 0 )
+				{
+					int iAnsi = ::WideCharToMultiByte( 936, 0, pwBuf, -1, NULL, 0, NULL, NULL );
+					if ( iAnsi > 0 )
+					{
+						char * pszAnsi = new char[iAnsi];
+						::WideCharToMultiByte( 936, 0, pwBuf, -1, pszAnsi, iAnsi, NULL, NULL );
+						sTpl = pszAnsi;
+						delete[] pszAnsi;
+					}
+				}
+				delete[] pwBuf;
+			}
+			if ( sTpl.GetLength() <= 0 )
+			{
+				sTpl = pszTpl;
+			}
+		}
+		CGString sHireName;
+		sHireName.Format( "\xB9\xCD\xD3\xB6\xB1\xF8-%s(%s)", (LPCTSTR) sTpl, (LPCTSTR) pChar->GetName());
+		SetName( sHireName );
+	}
+
 	if ( m_pNPC && m_pNPC->IsVendor())
 	{
 		// Clear my cash total.

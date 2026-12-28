@@ -1,4 +1,3 @@
-//
 // CCharNPCAct.CPP
 // Copyright Menace Software (www.menasoft.com).
 //
@@ -6,6 +5,400 @@
 //
 
 #include "graysvr.h"	// predef header.
+
+// ============================================================================
+// Pets / hirelings: bounded A* follow path.
+//
+// Sphere 0.51 has no navigation mesh. CChar::NPC_WalkToPoint only steps straight
+// at its target and, when the tile is blocked, falls back to a *random* sidestep,
+// which is why a follower shuffles left and right around a rock instead of going
+// around it. The search below is only used by STATF_Pet chars; everything else
+// keeps the legacy behaviour.
+// ============================================================================
+
+#define FOLLOWPATH_MAX_STEPS	64		// tiles per planned route
+#define FOLLOWPATH_MAX_NODES	512		// search budget per plan
+#define FOLLOWPATH_RADIUS		40		// search box around the start tile
+#define FOLLOWPATH_CACHE_MS		1500	// a route stays usable this long
+#define FOLLOWPATH_RETRY_MS		300		// do not replan more often than this
+#define FOLLOWPATH_MAX_Z_DIFF	8		// ignore routes that change level
+#define FOLLOW_STEP_MS			200		// follower cadence while near the master
+
+struct CFollowPathNode
+{
+	short		m_x;
+	short		m_y;
+	signed char	m_z;
+	int			m_iParent;
+	int			m_iG;
+	int			m_iF;
+	bool		m_bClosed;
+};
+
+struct CFollowPathCache
+{
+	DWORD		m_dwCharUID;
+	CPointMap	m_ptGoal;
+	CPointMap	m_ptSteps[FOLLOWPATH_MAX_STEPS];
+	int			m_iStepCount;
+	int			m_iStepNext;
+	DWORD		m_dwExpire;
+	DWORD		m_dwLastPlan;
+	DWORD		m_dwLastStep;	// last moment a follow step really happened
+	int			m_iFailCount;
+	bool		m_bValid;
+};
+
+static CFollowPathCache g_aFollowPath[16];
+
+static int FollowPath_Cost( int iDX, int iDY )
+{
+	int iAX = abs( iDX );
+	int iAY = abs( iDY );
+	int iMin = ( iAX < iAY ) ? iAX : iAY;
+	int iMax = ( iAX < iAY ) ? iAY : iAX;
+	return( 10 * ( iMax - iMin ) + 14 * iMin );
+}
+
+static CFollowPathCache * FollowPath_GetSlot( CChar * pChar )
+{
+	DWORD dwUID = (DWORD) pChar->GetUID();
+	CFollowPathCache * pRecycle = NULL;
+
+	for ( int i = 0; i < 16; i++ )
+	{
+		if ( g_aFollowPath[i].m_dwCharUID == dwUID )
+			return( &g_aFollowPath[i] );
+		if ( g_aFollowPath[i].m_dwCharUID == 0 && pRecycle == NULL )
+			pRecycle = &g_aFollowPath[i];
+	}
+	if ( pRecycle != NULL )
+	{
+		memset( pRecycle, 0, sizeof(CFollowPathCache));
+		pRecycle->m_dwCharUID = dwUID;
+		return( pRecycle );
+	}
+
+	// No free slot: steal the one that expired first.
+	CFollowPathCache * pWorst = &g_aFollowPath[0];
+	for ( int i = 1; i < 16; i++ )
+	{
+		if ( g_aFollowPath[i].m_dwExpire < pWorst->m_dwExpire )
+			pWorst = &g_aFollowPath[i];
+	}
+	memset( pWorst, 0, sizeof(CFollowPathCache));
+	pWorst->m_dwCharUID = dwUID;
+	return( pWorst );
+}
+
+static bool FollowPath_CanWalk( CChar * pChar, int iX, int iY, signed char zFrom, CPointMap & ptOut )
+{
+	// Static terrain test only (same rules as CChar::CheckValidMove, which is private).
+	// Dynamic checks (chars in the way, stamina, hurt items) stay in CanMoveWalkTo when
+	// the step is actually taken, so a route never blocks on a creature that will move.
+	if ( iX < 1 || iY < 1 || iX >= 0x10000 || iY >= 0x10000 )
+		return( false );
+
+	ptOut = CPointMap( (WORD) iX, (WORD) iY, zFrom );
+
+	CRegionBase * pArea = ptOut.GetRegion( REGION_TYPE_MULTI | REGION_TYPE_AREA );
+	if ( pArea == NULL )
+		return( false );
+
+	WORD wCan = pChar->GetMoveBlockFlags();
+	WORD wBlockFlags = wCan;
+	signed char z = g_World.GetHeight( ptOut, wBlockFlags, pArea );
+
+	if ( wCan != 0xFFFF )
+	{
+		if ( wBlockFlags &~ wCan )
+			return( false );
+		if ( ! pChar->IsStat( STATF_Fly ))
+		{
+			if ( z > ptOut.m_z + PLAYER_HEIGHT )
+				return( false );
+		}
+		if ( z >= UO_SIZE_Z )
+			return( false );
+	}
+
+	ptOut.m_z = z;
+	if ( abs( ptOut.m_z - zFrom ) > FOLLOWPATH_MAX_Z_DIFF )
+		return( false );
+	return( true );
+}
+
+static int FollowPath_Find( CChar * pChar, const CPointMap & ptFrom, const CPointMap & ptGoal,
+						   CPointMap * pSteps, int iMaxSteps )
+{
+	static CFollowPathNode s_Nodes[FOLLOWPATH_MAX_NODES];
+	static const int s_dx[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+	static const int s_dy[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+
+	int iFromX = ptFrom.m_x;
+	int iFromY = ptFrom.m_y;
+	int iGoalX = ptGoal.m_x;
+	int iGoalY = ptGoal.m_y;
+
+	int iNodeCount = 1;
+	s_Nodes[0].m_x = (short) ptFrom.m_x;
+	s_Nodes[0].m_y = (short) ptFrom.m_y;
+	s_Nodes[0].m_z = ptFrom.m_z;
+	s_Nodes[0].m_iParent = -1;
+	s_Nodes[0].m_iG = 0;
+	s_Nodes[0].m_iF = FollowPath_Cost( iGoalX - iFromX, iGoalY - iFromY );
+	s_Nodes[0].m_bClosed = false;
+
+	int iGoalNode = -1;
+
+	while ( true )
+	{
+		int iBest = -1;
+		int iBestF = 0;
+		for ( int i = 0; i < iNodeCount; i++ )
+		{
+			if ( s_Nodes[i].m_bClosed )
+				continue;
+			if ( iBest < 0 || s_Nodes[i].m_iF < iBestF )
+			{
+				iBest = i;
+				iBestF = s_Nodes[i].m_iF;
+			}
+		}
+		if ( iBest < 0 )
+			break;
+
+		int iDX = s_Nodes[iBest].m_x - iGoalX;
+		int iDY = s_Nodes[iBest].m_y - iGoalY;
+		if ( abs( iDX ) <= 1 && abs( iDY ) <= 1 )
+		{
+			// Adjacent to the goal is close enough: the master usually stands on it.
+			iGoalNode = iBest;
+			break;
+		}
+		s_Nodes[iBest].m_bClosed = true;
+
+		for ( int d = 0; d < 8; d++ )
+		{
+			int iNX = s_Nodes[iBest].m_x + s_dx[d];
+			int iNY = s_Nodes[iBest].m_y + s_dy[d];
+			if ( abs( iNX - iFromX ) > FOLLOWPATH_RADIUS || abs( iNY - iFromY ) > FOLLOWPATH_RADIUS )
+				continue;
+
+			int iStepCost = (( s_dx[d] != 0 ) && ( s_dy[d] != 0 )) ? 14 : 10;
+			int iG = s_Nodes[iBest].m_iG + iStepCost;
+
+			int iExist = -1;
+			for ( int k = 0; k < iNodeCount; k++ )
+			{
+				if ( s_Nodes[k].m_x == iNX && s_Nodes[k].m_y == iNY )
+				{
+					iExist = k;
+					break;
+				}
+			}
+			if ( iExist >= 0 )
+			{
+				if ( s_Nodes[iExist].m_bClosed || iG >= s_Nodes[iExist].m_iG )
+					continue;
+				s_Nodes[iExist].m_iG = iG;
+				s_Nodes[iExist].m_iParent = iBest;
+				s_Nodes[iExist].m_iF = iG + FollowPath_Cost( iGoalX - iNX, iGoalY - iNY );
+				continue;
+			}
+
+			if ( iNodeCount >= FOLLOWPATH_MAX_NODES )
+				continue;
+
+			CPointMap ptCell;
+			if ( ! FollowPath_CanWalk( pChar, iNX, iNY, s_Nodes[iBest].m_z, ptCell ))
+				continue;
+
+			s_Nodes[iNodeCount].m_x = (short) iNX;
+			s_Nodes[iNodeCount].m_y = (short) iNY;
+			s_Nodes[iNodeCount].m_z = ptCell.m_z;
+			s_Nodes[iNodeCount].m_iParent = iBest;
+			s_Nodes[iNodeCount].m_iG = iG;
+			s_Nodes[iNodeCount].m_iF = iG + FollowPath_Cost( iGoalX - iNX, iGoalY - iNY );
+			s_Nodes[iNodeCount].m_bClosed = false;
+			iNodeCount++;
+		}
+	}
+
+	if ( iGoalNode < 0 )
+		return( 0 );
+
+	// Walk the parent chain back to the start, then emit it in walking order.
+	CPointMap aRev[FOLLOWPATH_MAX_STEPS];
+	int iRev = 0;
+	for ( int i = iGoalNode; i >= 0 && iRev < FOLLOWPATH_MAX_STEPS; i = s_Nodes[i].m_iParent )
+	{
+		aRev[iRev] = CPointMap( (WORD) s_Nodes[i].m_x, (WORD) s_Nodes[i].m_y, s_Nodes[i].m_z );
+		iRev++;
+	}
+
+	int iOut = 0;
+	for ( int i = iRev - 2; i >= 0 && iOut < iMaxSteps; i-- )	// -2 skips the tile we already stand on
+		pSteps[iOut++] = aRev[i];
+
+	return( iOut );
+}
+
+static bool FollowPath_Plan( CChar * pChar, const CPointMap & ptGoal )
+{
+	CFollowPathCache * pCache = FollowPath_GetSlot( pChar );
+	DWORD dwNow = GetTickCount();
+
+	pCache->m_dwLastPlan = dwNow;
+	pCache->m_ptGoal = ptGoal;
+	pCache->m_iStepCount = 0;
+	pCache->m_iStepNext = 0;
+	pCache->m_iFailCount = 0;
+	pCache->m_bValid = false;
+
+	CPointMap aSteps[FOLLOWPATH_MAX_STEPS];
+	int iCount = FollowPath_Find( pChar, pChar->GetTopPoint(), ptGoal, aSteps, FOLLOWPATH_MAX_STEPS );
+	if ( iCount <= 0 )
+		return( false );
+
+	for ( int i = 0; i < iCount; i++ )
+		pCache->m_ptSteps[i] = aSteps[i];
+
+	pCache->m_iStepCount = iCount;
+	pCache->m_dwExpire = dwNow + FOLLOWPATH_CACHE_MS;
+	pCache->m_bValid = true;
+	return( true );
+}
+
+static int FollowPath_NextStep( CChar * pChar, const CPointMap & ptGoal, CPointMap & ptOut )
+{
+	// 1 = next tile, 0 = no route (planner may run), -1 = throttled, wait before replanning.
+	CFollowPathCache * pCache = FollowPath_GetSlot( pChar );
+	DWORD dwNow = GetTickCount();
+
+	if ( pCache->m_bValid &&
+		( dwNow > pCache->m_dwExpire || pCache->m_ptGoal.GetDist( ptGoal ) > 2 ))
+	{
+		pCache->m_bValid = false;
+	}
+
+	if ( ! pCache->m_bValid )
+	{
+		// Pets may replan on every server tick: a throttled replan leaves them standing
+		// still for as long as the timer runs, which reads as "slow to catch up".
+		DWORD dwRetry = pChar->IsStat( STATF_Pet ) ? 100 : FOLLOWPATH_RETRY_MS;
+		if ( pCache->m_dwLastPlan != 0 && ( dwNow - pCache->m_dwLastPlan ) < dwRetry )
+			return( -1 );
+		return( 0 );
+	}
+
+	while ( pCache->m_iStepNext < pCache->m_iStepCount )
+	{
+		const CPointMap & ptStep = pCache->m_ptSteps[pCache->m_iStepNext];
+		if ( pChar->GetTopPoint().IsSame2D( ptStep ))
+		{
+			pCache->m_iStepNext++;
+			continue;
+		}
+		if ( pChar->GetTopPoint().GetDist( ptStep ) > 1 )
+		{
+			pCache->m_bValid = false;	// we were pushed off the route
+			return( 0 );
+		}
+		// Peek only: the caller commits the step once the move actually happened, so a
+		// blocked detour tile is retried instead of silently eating a route slot.
+		ptOut = ptStep;
+		return( 1 );
+	}
+
+	pCache->m_bValid = false;
+	return( 0 );
+}
+
+static void FollowPath_Commit( CChar * pChar )
+{
+	CFollowPathCache * pCache = FollowPath_GetSlot( pChar );
+	if ( pCache->m_bValid && pCache->m_iStepNext < pCache->m_iStepCount )
+		pCache->m_iStepNext++;
+	pCache->m_iFailCount = 0;
+}
+
+static void FollowPath_Rollback( CChar * pChar )
+{
+	CFollowPathCache * pCache = FollowPath_GetSlot( pChar );
+	if ( ! pCache->m_bValid )
+		return;
+	// The step never happened. Retry the same tile next tick, but do not hug an
+	// unreachable route forever: after a few failures force a fresh plan.
+	pCache->m_iFailCount++;
+	if ( pCache->m_iFailCount >= 3 )
+	{
+		pCache->m_bValid = false;
+		pCache->m_iFailCount = 0;
+		pCache->m_dwLastPlan = 0;
+	}
+}
+
+////////////////////////////////////////////////////////////
+// Pet stray watch
+//
+// A pet that cannot walk back to its owner (blocked door, walled off
+// room, stuck on a ledge) would otherwise keep failing the A* plan and
+// stay behind forever. Watch the distance: as long as the pet keeps
+// making progress the timer is pushed back, when it stalls beyond the
+// sight radius for STRAY_BLINK_MS the pet blinks to its owner.
+
+#define STRAY_SLOTS			16
+#define STRAY_BLINK_MS		3000	// stalled this long out of sight -> blink
+
+struct CStrayWatch
+{
+	DWORD m_dwCharUID;
+	DWORD m_dwSince;		// when the current stall started
+	int m_iBestDist;		// closest distance reached during this stall
+};
+
+static CStrayWatch g_aStray[STRAY_SLOTS];
+
+static CStrayWatch * Stray_Find( CChar * pChar )
+{
+	// existing slot for this char or NULL.
+	DWORD dwUID = (DWORD) pChar->GetUID();
+	for ( int i = 0; i < STRAY_SLOTS; i++ )
+	{
+		if ( g_aStray[i].m_dwCharUID == dwUID )
+			return( &g_aStray[i] );
+	}
+	return( NULL );
+}
+
+static CStrayWatch * Stray_Alloc( CChar * pChar, int iDist )
+{
+	// existing slot, or a free one initialized for this char.
+	DWORD dwUID = (DWORD) pChar->GetUID();
+	CStrayWatch * pFree = NULL;
+	for ( int i = 0; i < STRAY_SLOTS; i++ )
+	{
+		if ( g_aStray[i].m_dwCharUID == dwUID )
+			return( &g_aStray[i] );
+		if ( ! g_aStray[i].m_dwCharUID && ! pFree )
+			pFree = &g_aStray[i];
+	}
+	if ( pFree )
+	{
+		pFree->m_dwCharUID = dwUID;
+		pFree->m_dwSince = GetTickCount();
+		pFree->m_iBestDist = iDist;
+	}
+	return( pFree );
+}
+
+static void Stray_Clear( CChar * pChar )
+{
+	CStrayWatch * pWatch = Stray_Find( pChar );
+	if ( pWatch )
+		pWatch->m_dwCharUID = 0;
+}
 
 //////////////////////////
 // CChar
@@ -814,33 +1207,66 @@ int CChar::NPC_WalkToPoint( bool fRun )
 
 	if ( ! CanMoveWalkTo(pt))
 	{
+		// Followers must never waste a tick: a pet that is squeezed against terrain gets a
+		// deterministic sidestep instead of the legacy 30%-chance of doing nothing.
+		const bool fPet = IsStat( STATF_Pet ) && ! IsStat( STATF_War );
+		const DIR_TYPE DirWant = Dir;
+		const CPointMap ptFrom = GetTopPoint();
+
 		// try to step around it ?
 		int iDiff = 0;
 		int iRand = GetRandVal( 100 );
-		if ( iRand < 30 )	// do nothing.
+		if ( iRand < 30 && ! fPet )	// do nothing.
 			return( 2 );
 		if ( iRand < 35 ) iDiff = 4;	// 5
 		else if ( iRand < 40 ) iDiff = 3;	// 10
 		else if ( iRand < 65 ) iDiff = 2;
 		else iDiff = 1;
 		if ( iRand & 1 ) iDiff = -iDiff;
-		pt = GetTopPoint();
-		Dir = GetDirTurn( Dir, iDiff );
+		pt = ptFrom;
+		Dir = GetDirTurn( DirWant, iDiff );
 		pt.Move( Dir );
+
 		if ( ! CanMoveWalkTo(pt))
 		{
-			// ??? Some object in my way that i could move ?
-			// Is there something in the way ?
-			// try to move it.
-			// NPC_MoveBlockingObject(pt);
-			return( 2 );
+			if ( ! fPet )
+			{
+				// ??? Some object in my way that i could move ?
+				// Is there something in the way ?
+				// try to move it.
+				// NPC_MoveBlockingObject(pt);
+				return( 2 );
+			}
+
+			// Pet: walk the fan of directions closest to the wanted one and take the first
+			// free tile. Cost is the same as one CanMoveWalkTo; the gain is that a detour
+			// around a rock or a door frame no longer costs a full 100ms tick.
+			bool fFound = false;
+			for ( int iTry = 1; iTry <= 3 && ! fFound; iTry++ )
+			{
+				for ( int iSign = -1; iSign <= 1; iSign += 2 )
+				{
+					DIR_TYPE dirTry = GetDirTurn( DirWant, iSign * iTry );
+					CPointMap ptTry = ptFrom;
+					ptTry.Move( dirTry );
+					if ( ! CanMoveWalkTo( ptTry ))
+						continue;
+					pt = ptTry;
+					Dir = dirTry;
+					fFound = true;
+					break;
+				}
+			}
+			if ( ! fFound )
+				return( 2 );
 		}
 	}
 
 
 	// ??? Make sure we are not facing a wall.
 	m_face_dir = Dir;	// Face this direction.
-	if ( fRun && ( ! m_pDef->Can(CAN_C_RUN|CAN_C_FLY) || m_StatStam <= 1 ))
+	// Pets/hirelings are driven by the server, so a low stamina pool must not pin them to walking speed.
+	if ( fRun && ( ! m_pDef->Can(CAN_C_RUN|CAN_C_FLY) || ( ! IsStat( STATF_Pet ) && m_StatStam <= 1 )))
 		fRun = false;
 
 	ModStat( STATF_Fly, fRun );
@@ -851,14 +1277,26 @@ int CChar::NPC_WalkToPoint( bool fRun )
 	UpdateMove( pold );
 	CheckLocation( false );	// Look for teleports etc.
 
-	// How fast can they move.
-	if ( fRun )
+	// How fast can they move. Timeout is counted in ticks (1 tick = 100ms, TICK_PER_SEC = 10).
+	int iDex = Stat_Get( STAT_DEX );
+	if ( iDex < 0 ) iDex = 0;
+	if ( iDex > 100 ) iDex = 100;
+	int iRunDelay = GetRandVal( (100-iDex)/4 + 1 ) * TICK_PER_SEC / 10;
+	int iWalkDelay = GetRandVal( (150-iDex)/2 + 1 ) * TICK_PER_SEC / 10;
+	if ( IsStat( STATF_Pet ))
 	{
-		SetTimeout( TICK_PER_SEC/4 + GetRandVal( (100-Stat_Get(STAT_DEX))/4 ) * TICK_PER_SEC / 10 );
+		// Pet/hireling: one tile per server tick (100ms), i.e. mounted-player running pace.
+		// The old DEX random term (rand 0..24 ticks, DEX=1 on hireling templates) added
+		// up to 2.4 seconds per step and is what made followers crawl.
+		SetTimeout( 1 );
+	}
+	else if ( fRun )
+	{
+		SetTimeout( TICK_PER_SEC/4 + iRunDelay );
 	}
 	else
 	{
-		SetTimeout( TICK_PER_SEC/2 + GetRandVal( (150- Stat_Get(STAT_DEX))/2 ) * TICK_PER_SEC / 10 );
+		SetTimeout( TICK_PER_SEC/2 + iWalkDelay );
 	}
 
 	return( 1 );
@@ -1610,6 +2048,39 @@ bool CChar::NPC_Act_Follow( bool fFlee, int maxDistance, bool forceDistance )
 		Skill_Start( SKILL_NONE );
 		return( false );
 	}
+	// ★ 宠物跟随被卡住时：距离主人超过 12 格就直接瞬移到主人身边 (2026-12-14)
+	if ( ! fFlee && IsStat( STATF_Pet ))
+	{
+		CChar * pOwner = NPC_GetOwner();
+		if ( pOwner != NULL && pOwner == pChar &&
+			GetTopPoint().GetDist( pOwner->GetTopPoint()) > 12 )
+		{
+			CPointMap ptOwner = pOwner->GetTopPoint();
+			CPointMap ptDest = ptOwner;
+			WORD wCan = GetMoveBlockFlags();
+			for ( int i = 0; i < DIR_QTY; i++ )
+			{
+				CPointMap ptTest = ptOwner;
+				ptTest.Move( (DIR_TYPE) i );
+				WORD wBlock = wCan;
+				ptTest.m_z = g_World.GetHeight( ptTest, wBlock, ptTest.GetRegion( REGION_TYPE_MULTI ));
+				if ( ! ( wBlock &~ wCan ))
+				{
+					ptDest = ptTest;
+					break;
+				}
+			}
+			Spell_Teleport( ptDest, false, false, ITEMID_NOTHING );
+			return( true );
+		}
+	}
+
+	// Pets/hirelings must be re-evaluated on every server tick. Every return path below
+	// that does not take a step leaves the timer expired, and CChar::OnTick then assigns a
+	// random default timeout of 0.3 up to 7.7 seconds - which is exactly why a hireling
+	// only caught up seconds after the master had already stopped.
+	if ( IsStat( STATF_Pet ) && ! IsStat( STATF_War ))
+		SetTimeout( 1 );
 
 	// Have to be able to see target to follow.
 	if ( CanSee( pChar ))
@@ -1651,7 +2122,84 @@ bool CChar::NPC_Act_Follow( bool fFlee, int maxDistance, bool forceDistance )
 			return( false );
 	}
 
-	NPC_WalkToPoint( IsStat( STATF_War ) ? true : ( dist > 3 ));
+	// A follower must keep up with a running master: run as soon as we lag more than 1 tile.
+	bool fRunFollow = IsStat( STATF_War ) ? true : ( dist > 1 );
+	if ( IsStat( STATF_Pet ) && dist > 1 )
+		fRunFollow = true;
+
+	if ( IsStat( STATF_Pet ) && ! forceDistance && dist > 1 )
+	{
+		// A follower walks at a steady cadence instead of warping. The world pulse drives
+		// every NPC once per SECTOR_TICK_PERIOD, so the time between two packets is what the
+		// client renders as movement speed:
+		//   1. never waste a pulse - a blocked tile is retried the other way round (straight
+		//      after a blocked detour, a detour after a blocked straight line), and a route
+		//      tile is only consumed once the step really happened;
+		//   2. never push two tiles out in one pulse - that is what read as a short teleport.
+		//      Near the master the pet keeps the running-player cadence (FOLLOW_STEP_MS per
+		//      tile), farther away it simply takes a single tile on every pulse instead.
+		CFollowPathCache * pGate = FollowPath_GetSlot( this );
+		const DWORD dwNow = GetTickCount();
+		const DWORD dwGap = ( dist >= 6 ) ? 0 : FOLLOW_STEP_MS;
+		if ( pGate->m_dwLastStep != 0 && ( DWORD )( dwNow - pGate->m_dwLastStep ) < dwGap )
+		{
+			SetTimeout( 1 );	// stay armed: look again on the next pulse
+			return( true );
+		}
+
+		CPointMap ptGoal = m_Act_p;
+		bool fMoved = false;
+		CPointMap ptStep;
+		int iRoute = FollowPath_NextStep( this, ptGoal, ptStep );
+
+		m_Act_p = ( iRoute == 1 ) ? ptStep : ptGoal;
+		if ( NPC_WalkToPoint( fRunFollow ) == 1 )
+		{
+			if ( iRoute == 1 )
+				FollowPath_Commit( this );
+			fMoved = true;
+		}
+		else if ( iRoute == 1 )
+		{
+			FollowPath_Rollback( this );	// keep the route, retry this tile next pulse
+		}
+
+		if ( ! fMoved )
+		{
+			CPointMap ptStep2;
+			bool fRoute2 = false;
+
+			if ( iRoute == 1 )
+			{
+				ptStep2 = ptGoal;	// detour tile blocked: try the straight line instead
+			}
+			else if ( FollowPath_Plan( this, ptGoal ) &&
+					  FollowPath_NextStep( this, ptGoal, ptStep2 ) == 1 )
+			{
+				fRoute2 = true;
+			}
+			else
+			{
+				ptStep2 = ptGoal;
+			}
+
+			m_Act_p = ptStep2;
+			if ( NPC_WalkToPoint( fRunFollow ) == 1 )
+			{
+				if ( fRoute2 )
+					FollowPath_Commit( this );
+				fMoved = true;
+			}
+		}
+
+		// A blocked follower must retry on the very next pulse, not after the cadence gate.
+		pGate->m_dwLastStep = fMoved ? GetTickCount() : ( dwNow - FOLLOW_STEP_MS );
+
+		m_Act_p = ptGoal;
+		return( true );
+	}
+
+	NPC_WalkToPoint( fRunFollow );
 	return( true );
 }
 
@@ -1666,6 +2214,8 @@ bool CChar::NPC_FightCast( CChar * pChar )
 		return( false );
 
 	int iDist = GetTopDist3D( pChar );
+	if ( ! CanSeeLOS( pChar ))
+		return( false );	// wall in between: Spell_CanCast would refuse anyway, close in instead
 	if ( iDist > ((UO_MAP_VIEW_SIGHT*3)/4))
 		return( false );
 
@@ -1708,25 +2258,35 @@ bool CChar::NPC_FightCast( CChar * pChar )
 	CItem * pSpellbook = GetSpellbook();
 	SPELL_TYPE spell;
 
-	for ( int i = GetRandVal( imaxspell ); 1; i++ )
+	if ( pSpellbook )
 	{
-		if ( i >= imaxspell )	// didn't find a spell.
-			return( false );
-
-		spell = (SPELL_TYPE) i;
-		const CSpellDef * pDef = g_Serv.m_SpellDefs[i];
-		if ( pSpellbook )
+		// 2026-12-20: pick a random castable spell from the spellbook (uniform).
+		SPELL_TYPE candidates[SPELL_BASE_QTY];
+		int iCandidates = 0;
+		for ( int i = 1; i < imaxspell; i++ )
 		{
-			if ( ! pSpellbook->IsSpellInBook(spell))
+			spell = (SPELL_TYPE) i;
+			if ( ! pSpellbook->IsSpellInBook( spell ))
 				continue;
 
-			if ( ! pDef->IsSpellType( SPELLFLAG_HARM ))
-			{
-				// Heal, enhance myself, help friends or dispel conjured creatures.
-			}
+			if ( ! Spell_CanCast( spell, true, this, false ))
+				continue;
+
+			candidates[iCandidates++] = spell;
 		}
-		else
+		if ( iCandidates <= 0 )
+			return( false );
+		spell = candidates[GetRandVal( iCandidates )];
+	}
+	else
+	{
+		for ( int i = GetRandVal( imaxspell ); 1; i++ )
 		{
+			if ( i >= imaxspell )	// didn't find a spell.
+				return( false );
+
+			spell = (SPELL_TYPE) i;
+			const CSpellDef * pDef = g_Serv.m_SpellDefs[i];
 			if ( ! pDef->IsSpellType( SPELLFLAG_HARM ))
 				continue;
 
@@ -1737,12 +2297,12 @@ bool CChar::NPC_FightCast( CChar * pChar )
 			// less chance for field spells as well
 			if ( pDef->IsSpellType( SPELLFLAG_FIELD ) && GetRandVal( 4 ))
 				continue;
+
+			if ( ! Spell_CanCast( spell, true, this, false ))
+				continue;
+
+			break;	// I like this spell.
 		}
-
-		if ( ! Spell_CanCast( spell, true, this, false ))
-			continue;
-
-		break;	// I like this spell.
 	}
 
 	// KRJ - give us some distance
@@ -2099,6 +2659,29 @@ void CChar::NPC_Act_Idle()
 	{
 		// Just wait for the next command.
 		return;
+	}
+
+	// A pet must not dawdle when its master walks away: skip the look-around scan
+	// (which requires a clean line of sight) and start following on the very next tick.
+	if ( IsStat( STATF_Pet ) && ! IsStat( STATF_War ))
+	{
+		CChar * pPetOwn = NPC_GetOwner();
+		if ( pPetOwn != NULL && pPetOwn != this )
+		{
+			if ( GetTopPoint().GetDist( pPetOwn->GetTopPoint()) > 1 )
+			{
+				m_Act_Targ = pPetOwn->GetUID();
+				m_pNPC->m_Act_Motivation = 50;
+				Skill_Start( NPCACT_FOLLOW_TARG );
+				return;
+			}
+
+			// Hugging the master: re-check every tick instead of otherwise falling through to
+			// the idle behaviour that ends with a random 0.3-7.7s default timeout. Without this
+			// the hireling kept sleeping while the master already walked off.
+			SetTimeout( 1 );
+			return;
+		}
 	}
 
 	m_pNPC->m_Act_Motivation = 0;	// we have no motivation to do anything.
@@ -2505,15 +3088,56 @@ void CChar::NPC_OnTickAction()
 		break;
 
 	case NPCACT_FOLLOW_TARG:
-		// continue to follow our target.
-		NPC_Act_Follow();
-		break;
+    // continue to follow our target.
+   		NPC_LookAround();       // scan every tick - instant response to owner's combat
+   		NPC_Act_Follow();
+   		// Out of sight and making no progress: blink to the owner instead of
+   		// standing behind a blocked door / wall / ledge forever.
+   		if ( IsStat( STATF_Pet ) && ! IsClient())
+   		{
+   			CChar * pStrayOwn = NPC_GetOwner();
+   			if ( pStrayOwn != NULL && pStrayOwn != this )
+   			{
+   				int iOwnDist = GetTopDist3D( pStrayOwn );
+   				if ( iOwnDist <= UO_MAP_VIEW_SIGHT )
+   				{
+   					Stray_Clear( this );
+   				}
+   				else
+   				{
+   					CStrayWatch * pWatch = Stray_Alloc( this, iOwnDist );
+   					if ( pWatch != NULL )
+   					{
+   						DWORD dwNow = GetTickCount();
+   						if ( iOwnDist < pWatch->m_iBestDist )	// one tile of progress is enough to reset the stall
+   						{
+   							pWatch->m_iBestDist = iOwnDist;	// still closing in
+   							pWatch->m_dwSince = dwNow;
+   						}
+   						else if (( dwNow - pWatch->m_dwSince ) >= STRAY_BLINK_MS )
+   						{
+   							if ( Spell_Teleport( pStrayOwn->GetTopPoint(), false, false ))
+   							{
+   								g_Log.Event( LOGL_WARN, "PetStrayBlink pet=0%x master=0%x dist=%d\n",
+   									(DWORD) GetUID(), (DWORD) pStrayOwn->GetUID(), iOwnDist );
+   								Stray_Clear( this );
+   							}
+   							else
+   							{
+   								pWatch->m_dwSince = dwNow;	// landing blocked, retry later
+   							}
+   						}
+   					}
+   				}
+   			}
+   		}
+   		break;
 	case NPCACT_STAY:
 		// Just stay here til told to do otherwise.
 		break;
 	case NPCACT_GOTO:
 		// Still trying to get to this point.
-		switch ( NPC_WalkToPoint())
+		switch ( NPC_WalkToPoint( IsStat( STATF_Pet )))
 		{
 		case 0:
 			// We reached our destination
@@ -2525,6 +3149,22 @@ void CChar::NPC_OnTickAction()
 		case 2:
 			// Give it up...
 			// Go directly there...
+			if ( ! IsClient() && IsStat( STATF_Pet ))
+			{
+				// Path is blocked. A pet must never be blinked onto the master's tile:
+				// if the master is close, keep following instead of teleporting.
+				CChar * pPetOwn = NPC_GetOwner();
+				if ( pPetOwn != NULL && pPetOwn != this &&
+					GetTopPoint().GetDist( pPetOwn->GetTopPoint()) <= 12 )
+				{
+					g_Log.Event( LOGL_WARN, "PetGotoBlocked pet=0%x master=0%x dist=%d\n",
+						(DWORD) GetUID(), (DWORD) pPetOwn->GetUID(),
+						(int) GetTopPoint().GetDist( pPetOwn->GetTopPoint()));
+					m_Act_Targ = pPetOwn->GetUID();
+					Skill_Start( NPCACT_FOLLOW_TARG );
+					break;
+				}
+			}
 			if ( m_Act_p.IsValid() && IsHuman() && !IsStat( STATF_Freeze|STATF_Stone ))
 				Spell_Teleport( m_Act_p, true, false);
 			else

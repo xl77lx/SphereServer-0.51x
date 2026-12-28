@@ -2082,6 +2082,7 @@ enum CV_TYPE
 	CV_REMOVE,
 	CV_RESURRECT,
 	CV_SALUTE,	//	salute to player
+	CV_SETOWNER,	// set my owner = the scripter (hirelings)
 	CV_SKILL,
 	CV_SLEEP,
 	CV_SUICIDE,
@@ -2141,6 +2142,7 @@ bool CChar::r_Verb( CScript &s, CTextConsole * pSrc ) // Execute command from sc
 		"REMOVE",
 		"RESURRECT",
 		"SALUTE",	//	salute to player
+		"SETOWNER",	// set my owner = the scripter (hirelings)
 		"SKILL",
 		"SLEEP",
 		"SUICIDE",
@@ -2410,6 +2412,17 @@ do_pardon:
 	case CV_SALUTE:	//	salute to player
 		UpdateDir( pCharSrc );
 		UpdateAnimate( ANIM_SALUTE, false );
+		break;
+	case CV_SETOWNER:	// hireling: <NPC>.SETOWNER  -> NPC belongs to (and follows) the scripter
+		{
+			if ( m_pPlayer || pCharSrc == NULL || pCharSrc == this )
+				return( false );
+			if ( ! NPC_SetOwner( pCharSrc ))
+				return( false );
+			Memory_AddObjTypes( pCharSrc, MEMORY_FOLLOW );
+			Skill_Start( SKILL_NONE );
+			Update();
+		}
 		break;
 	case CV_SKILL:
 		Skill_Start( (SKILL_TYPE) s.GetArgVal());
@@ -4758,6 +4771,22 @@ bool CChar::MoveTo( CPointMap pt )
 
 	if ( ! pt.IsValid())
 		return false;
+
+	// Safety net: a pet/follower must never be moved onto its master's tile by ANY code path.
+	// (walking is collision checked anyway; only teleports can land on the same tile)
+	if ( ! IsClient() && IsStat( STATF_Pet ) && GetTopPoint().IsValid())
+	{
+		CChar * pOwnMv = NPC_GetOwner();
+		if ( pOwnMv != NULL && pOwnMv != this &&
+			pOwnMv->GetTopPoint().IsSame2D( pt ) &&
+			! GetTopPoint().IsSame2D( pt ))
+		{
+			g_Log.Event( LOGL_WARN, "PetSameTileBlocked pet=0%x master=0%x from=%d,%d to=%d,%d\n",
+				(DWORD) GetUID(), (DWORD) pOwnMv->GetUID(),
+				GetTopPoint().m_x, GetTopPoint().m_y, pt.m_x, pt.m_y );
+			return false;
+		}
+	}
 
 	if ( m_pPlayer && ! IsClient())	// moving a logged out client !
 	{

@@ -1930,7 +1930,7 @@ void CClient::Event_TalkUNICODE()
 
 	TCHAR szText[MAX_TALK_BUFFER];
 	int iLen = CvtNUNICODEToSystem( szText, m_bin.TalkUNICODE.m_utext, sizeof( szText ));
-	if ( iLen <= 0 || ChkStrn((char*)m_bin.TalkUNICODE.m_utext, "\n\r", iLen))
+	if ( iLen <= 0 )
 		return;
 
 	m_bin.TalkUNICODE.m_utext[ iLen ] = '\0';
@@ -2023,7 +2023,7 @@ void CClient::Event_SetName( CObjUID uid )
 	if ( g_Serv.IsObscene( m_bin.CharName.m_name ))
 		return;
 
-	if (ChkStr((char*)&pChar[0], "\n\r[]@\\^£$%&=#§*<>|1234567890,.-;:_/\"!?()°+ηςΰωθιμ"))
+	if (ChkStr((char*)&pChar[0], "\n\r[]@\\^Β£$%&=#Β§*<>|1234567890,.-;:_/\"!?()Β°+Γ§Γ²Γ ΓΉΓ¨Γ©Γ¬"))
 		return;
 
 	//name must not contain any unwanted spaces
@@ -3118,10 +3118,41 @@ bool CClient::xDispatchMsg()
 	switch ( m_bin.Default.m_Cmd )
 	{
 	case XCMD_Walk: // Walk
+		{
+			// walk5 diag: prove whether a walk packet reaches the server at all and
+			// which protocol branch it takes. at most 10 lines per server run.
+			static int s_iWalkDiag = 0;
+			if ( s_iWalkDiag < 10 )
+			{
+				s_iWalkDiag++;
+				FILE * fpDiag = fopen( "walk_diag.log", "a" );
+				if ( fpDiag != NULL )
+				{
+					fprintf( fpDiag, "DIAG-D%d ver=%d binlen=%d need26=%d need25=%d haschar=%d\n",
+						s_iWalkDiag, (int) m_Crypt.GetClientVersion(), (int) m_bin_len,
+						(int) sizeof( m_bin.Walk_v26 ), (int) sizeof( m_bin.Walk_v25 ),
+						(int) ( m_pChar != NULL ));
+					fclose( fpDiag );
+				}
+			}
+		}
 		if ( m_Crypt.GetClientVersion() >= 12600 )
 		{
-			if ( ! xCheckSize( sizeof( m_bin.Walk_v26 ))) return(false);
-			Event_Walking( m_bin.Walk_v26.m_dir, m_bin.Walk_v26.m_count, m_bin.Walk_v26.m_cryptcode );
+			if ( ! xCheckSize( sizeof( m_bin.Walk_v26 )))
+			{
+				// guard walk B: a 1.26 client must send the 7 byte walk packet.
+				GuardWalkBadPacket( "walk-v25-on-126" );
+				return( false );
+			}
+			// guard walk C: the fastwalk key has to be one of the keys we handed out.
+			int iGuardWalk = GuardWalkCheck( m_bin.Walk_v26.m_cryptcode );
+			if ( iGuardWalk == 2 )
+				return( false );	// enforce mode: not a stock client, kill the connection
+			if ( iGuardWalk == 0 )
+			{
+				GuardWalkRate();	// guard walk D: step rate window
+				Event_Walking( m_bin.Walk_v26.m_dir, m_bin.Walk_v26.m_count, m_bin.Walk_v26.m_cryptcode );
+			}
 		}
 		else
 		{
